@@ -1,6 +1,12 @@
 use futures_io::*;
 use futures_util::io::*;
-use std::{ffi::CStr, io, ops::Range};
+use std::{
+    ffi::CStr,
+    io,
+    ops::Range,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use super::binding;
 use log::debug;
@@ -65,19 +71,70 @@ where
     Ok(bytes_read)
 }
 
-struct SrcBuffer<R> {
+/// A source that may seek to re-read evicted blocks.
+///
+/// Adapters support both forward-only and seekable streaming sources.
+trait Source: AsyncRead + Unpin {
+    /// Reposition to an absolute byte offset.
+    ///
+    /// `Ok(true)` means the source now reads from `pos`; `Ok(false)` means the
+    /// adapter does not support seeking. `Err` reports an I/O failure.
+    async fn try_seek(&mut self, pos: u64) -> io::Result<bool>;
+}
+
+/// Non-seeking [`Source`] adapter: always reports that seek-back is unavailable.
+struct NoSeek<R>(R);
+
+/// Seekable [`Source`] adapter: repositions the underlying reader for seek-back.
+struct SeekBack<R>(R);
+
+impl<R: AsyncRead + Unpin> AsyncRead for NoSeek<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buffer)
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for SeekBack<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buffer)
+    }
+}
+
+impl<R: AsyncRead + Unpin> Source for NoSeek<R> {
+    async fn try_seek(&mut self, _pos: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+impl<R: AsyncRead + AsyncSeek + Unpin> Source for SeekBack<R> {
+    async fn try_seek(&mut self, pos: u64) -> io::Result<bool> {
+        self.0.seek(futures_io::SeekFrom::Start(pos)).await?;
+        Ok(true)
+    }
+}
+
+struct SrcBuffer<S> {
     src: binding::xd3_source,
-    read: R,
+    read: S,
     read_len: usize,
     eof_known: bool,
 
     block_count: usize,
     block_offset: usize,
     buf: Box<[u8]>,
+    scratch: Box<[u8]>,
 }
 
-impl<R: AsyncRead + Unpin> SrcBuffer<R> {
-    async fn new(mut read: R) -> std::result::Result<Self, StreamError> {
+impl<S: Source> SrcBuffer<S> {
+    async fn with_source(mut read: S) -> std::result::Result<Self, StreamError> {
         let block_count = 64;
         let max_winsize = XD3_DEFAULT_SRCWINSZ;
         let blksize = max_winsize / block_count;
@@ -92,7 +149,9 @@ impl<R: AsyncRead + Unpin> SrcBuffer<R> {
         let read_len = read_until_full_or_eof(&mut read, &mut buf)
             .await
             .map_err(StreamError::SourceRead)?;
-        debug!("SrcBuffer::new read_len={}", read_len);
+        debug!("SrcBuffer::with_source read_len={}", read_len);
+
+        let scratch = vec![0u8; blksize].into_boxed_slice();
 
         Ok(Self {
             src,
@@ -103,6 +162,7 @@ impl<R: AsyncRead + Unpin> SrcBuffer<R> {
             block_count,
             block_offset: 0,
             buf: buf.into_boxed_slice(),
+            scratch,
         })
     }
 
@@ -152,16 +212,61 @@ impl<R: AsyncRead + Unpin> SrcBuffer<R> {
 
     fn block_range(&self, idx: usize) -> Range<usize> {
         debug!("idx={}, offset={}", idx, self.block_offset);
-        assert!(idx >= self.block_offset && idx < self.block_offset + self.block_count);
+        debug_assert!(
+            idx >= self.block_offset && idx < self.block_offset + self.block_count,
+            "block_range called for an out-of-ring block; getblk must classify first"
+        );
 
-        let block_index = idx;
         let ring_index = idx % self.block_count;
         let block_size = self.src.blksize as usize;
-        let source_offset = block_index.saturating_mul(block_size);
+        let source_offset = idx.saturating_mul(block_size);
         let block_len = self.read_len.saturating_sub(source_offset).min(block_size);
         let start = block_size * ring_index;
 
         start..start + block_len
+    }
+
+    /// Re-read an evicted block into [`SrcBuffer::scratch`].
+    ///
+    /// Returns `Ok(None)` if the adapter cannot seek. Otherwise, reads the
+    /// block and attempts to restore the source position to `read_len`.
+    async fn read_evicted_block(
+        &mut self,
+        blkno: usize,
+    ) -> std::result::Result<Option<usize>, StreamError> {
+        let block_size = self.src.blksize as usize;
+        let start = (blkno as u64)
+            .checked_mul(block_size as u64)
+            .ok_or(StreamError::SourceSizeOverflow)?;
+
+        if !self
+            .read
+            .try_seek(start)
+            .await
+            .map_err(StreamError::SourceRead)?
+        {
+            return Ok(None);
+        }
+
+        let want = if self.eof_known {
+            let remaining = (self.read_len as u64).saturating_sub(start);
+            (block_size as u64).min(remaining) as usize
+        } else {
+            block_size
+        };
+
+        let (scratch, read) = (&mut self.scratch, &mut self.read);
+        let len = read_until_full_or_eof(read, &mut scratch[..want])
+            .await
+            .map_err(StreamError::SourceRead)?;
+
+        let frontier = self.read_len as u64;
+        self.read
+            .try_seek(frontier)
+            .await
+            .map_err(StreamError::SourceRead)?;
+
+        Ok(Some(len))
     }
 
     async fn getblk(&mut self) -> std::result::Result<(), StreamError> {
@@ -172,10 +277,28 @@ impl<R: AsyncRead + Unpin> SrcBuffer<R> {
 
         let blkno = self.src.getblkno as usize;
         self.prepare(blkno).await?;
-        let range = self.block_range(blkno);
+
+        // Evicted blocks must be reread before they are sent to xdelta3.
+        let data: &[u8] =
+            if blkno >= self.block_offset && blkno < self.block_offset + self.block_count {
+                let range = self.block_range(blkno);
+                &self.buf[range]
+            } else if blkno < self.block_offset {
+                match self.read_evicted_block(blkno).await? {
+                    Some(len) => &self.scratch[..len],
+                    None => {
+                        return Err(StreamError::SourceRead(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "source cannot reread an evicted block",
+                        )));
+                    }
+                }
+            } else {
+                // Requested a block past the end of a source whose size is known.
+                &[][..]
+            };
 
         let src = &mut self.src;
-        let data = &self.buf[range];
 
         src.curblkno = src.getblkno;
         src.curblk = data.as_ptr();
@@ -197,6 +320,13 @@ impl<R: AsyncRead + Unpin> SrcBuffer<R> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<R: AsyncRead + Unpin> SrcBuffer<NoSeek<R>> {
+    async fn new(read: R) -> std::result::Result<Self, StreamError> {
+        Self::with_source(NoSeek(read)).await
     }
 }
 
@@ -234,7 +364,8 @@ where
 ///
 /// # Errors
 /// Returns [`StreamError`] if reading either input, writing or flushing output,
-/// or an xdelta3 operation fails.
+/// or an xdelta3 operation fails. If an evicted source block is requested,
+/// returns [`StreamError::SourceRead`] with [`io::ErrorKind::Unsupported`].
 pub async fn try_decode_async<R1, R2, W>(
     input: R1,
     src: R2,
@@ -245,7 +376,29 @@ where
     R2: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    process_async(Mode::Decode, input, src, out).await
+    process_async(Mode::Decode, input, NoSeek(src), out).await
+}
+
+/// Decodes a VCDIFF input against a seekable source and streams the result to
+/// `out`.
+///
+/// Unlike [`try_decode_async`], this can seek to read source blocks that have
+/// left the in-memory ring.
+///
+/// # Errors
+/// Returns [`StreamError`] if reading either input, writing or flushing output,
+/// or an xdelta3 operation fails.
+pub async fn try_decode_async_seekable<R1, R2, W>(
+    input: R1,
+    src: R2,
+    out: W,
+) -> std::result::Result<(), StreamError>
+where
+    R1: AsyncRead + Unpin,
+    R2: AsyncRead + AsyncSeek + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    process_async(Mode::Decode, input, SeekBack(src), out).await
 }
 
 /// Encodes `input` against `src`, returning `None` on failure without the error details.
@@ -265,7 +418,8 @@ where
 ///
 /// # Errors
 /// Returns [`StreamError`] if reading either input, writing or flushing output,
-/// or an xdelta3 operation fails.
+/// or an xdelta3 operation fails. If an evicted source block is requested,
+/// returns [`StreamError::SourceRead`] with [`io::ErrorKind::Unsupported`].
 pub async fn try_encode_async<R1, R2, W>(
     input: R1,
     src: R2,
@@ -276,7 +430,29 @@ where
     R2: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    process_async(Mode::Encode, input, src, out).await
+    process_async(Mode::Encode, input, NoSeek(src), out).await
+}
+
+/// Encodes `input` against a seekable `src` and streams the VCDIFF patch to
+/// `out`.
+///
+/// Unlike [`try_encode_async`], this can seek to read source blocks that have
+/// left the in-memory ring, allowing the encoder to use those matches.
+///
+/// # Errors
+/// Returns [`StreamError`] if reading either input, writing or flushing output,
+/// or an xdelta3 operation fails.
+pub async fn try_encode_async_seekable<R1, R2, W>(
+    input: R1,
+    src: R2,
+    out: W,
+) -> std::result::Result<(), StreamError>
+where
+    R1: AsyncRead + Unpin,
+    R2: AsyncRead + AsyncSeek + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    process_async(Mode::Encode, input, SeekBack(src), out).await
 }
 
 enum Mode {
@@ -284,15 +460,15 @@ enum Mode {
     Decode,
 }
 
-async fn process_async<R1, R2, W>(
+async fn process_async<R1, S, W>(
     mode: Mode,
     mut input: R1,
-    src: R2,
+    src: S,
     mut out: W,
 ) -> std::result::Result<(), StreamError>
 where
     R1: AsyncRead + Unpin,
-    R2: AsyncRead + Unpin,
+    S: Source,
     W: AsyncWrite + Unpin,
 {
     let mut stream = Xd3Stream::new();
@@ -300,7 +476,7 @@ where
     let mut cfg: binding::xd3_config = unsafe { std::mem::zeroed() };
     cfg.winsize = XD3_DEFAULT_WINSIZE as u32;
 
-    let mut src_buf = SrcBuffer::new(src).await?;
+    let mut src_buf = SrcBuffer::with_source(src).await?;
 
     let ret = unsafe { binding::xd3_config_stream(stream, &mut cfg) };
     if ret != 0 {
@@ -429,6 +605,51 @@ mod tests {
         }
     }
 
+    struct SeekableReader {
+        bytes: Vec<u8>,
+        pos: u64,
+    }
+
+    impl AsyncRead for SeekableReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let reader = self.get_mut();
+            let start = reader.pos as usize;
+            let end = start.saturating_add(buffer.len()).min(reader.bytes.len());
+            let read_size = end - start;
+            buffer[..read_size].copy_from_slice(&reader.bytes[start..end]);
+            reader.pos = end as u64;
+            Poll::Ready(Ok(read_size))
+        }
+    }
+
+    impl AsyncSeek for SeekableReader {
+        fn poll_seek(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            from: futures_io::SeekFrom,
+        ) -> Poll<io::Result<u64>> {
+            let reader = self.get_mut();
+            let len = reader.bytes.len() as i64;
+            let next = match from {
+                futures_io::SeekFrom::Start(pos) => pos as i64,
+                futures_io::SeekFrom::End(delta) => len + delta,
+                futures_io::SeekFrom::Current(delta) => reader.pos as i64 + delta,
+            };
+            if next < 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot seek before start",
+                )));
+            }
+            reader.pos = next as u64;
+            Poll::Ready(Ok(reader.pos))
+        }
+    }
+
     #[test]
     fn source_buffer_fills_initial_window_across_short_reads() {
         let source = vec![0x5a; 1024 * 1024];
@@ -475,5 +696,97 @@ mod tests {
         assert!(source_buffer.buf[PARTIAL_BLOCK_SIZE..BLOCK_SIZE]
             .iter()
             .all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn source_buffer_seek_back_serves_evicted_block_and_restores_frontier() {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        let source: Vec<u8> = (0..(3 * BLOCK_SIZE)).map(|i| (i % 251) as u8).collect();
+        let reader = SeekableReader {
+            bytes: source.clone(),
+            pos: 0,
+        };
+
+        let mut source_buffer =
+            futures::executor::block_on(SrcBuffer::with_source(SeekBack(reader)))
+                .expect("seekable source should initialize");
+        assert!(source_buffer.eof_known);
+        assert_eq!(source_buffer.read_len, source.len());
+
+        // Pretend block 0 has already left the ring, then request it.
+        source_buffer.block_offset = 1;
+        source_buffer.src.getblkno = 0;
+        futures::executor::block_on(source_buffer.getblk()).expect("seek-back read should succeed");
+
+        assert_eq!(source_buffer.src.onblk as usize, BLOCK_SIZE);
+        let served = unsafe {
+            std::slice::from_raw_parts(source_buffer.src.curblk, source_buffer.src.onblk as usize)
+        };
+        assert_eq!(served, &source[..BLOCK_SIZE]);
+        // The forward frontier must be restored for the next sequential fetch.
+        assert_eq!(source_buffer.read.0.pos, source.len() as u64);
+    }
+
+    #[test]
+    fn source_buffer_rejects_evicted_block_when_unseekable() {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        let source = vec![0x5au8; 3 * BLOCK_SIZE];
+        let reader = SeekableReader {
+            bytes: source,
+            pos: 0,
+        };
+
+        let mut source_buffer = futures::executor::block_on(SrcBuffer::with_source(NoSeek(reader)))
+            .expect("source should initialize");
+
+        // Request a block that is behind the ring from a non-seekable source.
+        source_buffer.block_offset = 1;
+        source_buffer.src.getblkno = 0;
+        let result = futures::executor::block_on(source_buffer.getblk());
+
+        assert!(matches!(
+            result,
+            Err(StreamError::SourceRead(ref error)) if error.kind() == io::ErrorKind::Unsupported
+        ));
+        assert!(source_buffer.src.curblk.is_null());
+    }
+
+    #[test]
+    fn decode_reports_unavailable_block_and_seekable_decode_succeeds() {
+        const SEGMENT_SIZE: usize = 16 * 1024;
+        let mut source = vec![0; XD3_DEFAULT_SRCWINSZ + SEGMENT_SIZE];
+        let (first, last) = source.split_at_mut(XD3_DEFAULT_SRCWINSZ);
+        let mut state = 0x9e37_79b9_u32;
+        for byte in first[..SEGMENT_SIZE].iter_mut().chain(last.iter_mut()) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = (state >> 16) as u8;
+        }
+
+        let mut target = Vec::with_capacity(2 * SEGMENT_SIZE);
+        target.extend_from_slice(&source[XD3_DEFAULT_SRCWINSZ..]);
+        target.extend_from_slice(&source[..SEGMENT_SIZE]);
+        let patch = crate::encode(&target, &source).expect("patch encoding should succeed");
+
+        let mut output = futures::io::Cursor::new(Vec::new());
+        let result = futures::executor::block_on(try_decode_async(
+            futures::io::Cursor::new(&patch),
+            futures::io::Cursor::new(&source),
+            &mut output,
+        ));
+        assert!(matches!(
+            result,
+            Err(StreamError::SourceRead(ref error)) if error.kind() == io::ErrorKind::Unsupported
+        ));
+
+        let mut output = futures::io::Cursor::new(Vec::new());
+        futures::executor::block_on(try_decode_async_seekable(
+            futures::io::Cursor::new(&patch),
+            futures::io::Cursor::new(&source),
+            &mut output,
+        ))
+        .expect("seekable decode should succeed");
+        assert_eq!(output.into_inner(), target);
     }
 }
