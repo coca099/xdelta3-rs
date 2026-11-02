@@ -77,6 +77,31 @@ mod tests {
         Ok(out)
     }
 
+    /// Builds a single-window VCDIFF patch that copies four source bytes
+    /// starting at `offset`.
+    #[cfg(feature = "stream")]
+    fn source_copy_patch(offset: u64) -> Vec<u8> {
+        let mut encoded_offset = Vec::new();
+        let mut remaining = offset;
+        loop {
+            encoded_offset.push((remaining & 0x7f) as u8);
+            remaining >>= 7;
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        // Start with the VCDIFF header and a `VCD_SOURCE` length of four. The
+        // source-position varint follows, then `COPY(4)` reads from address 0.
+        let mut patch = vec![0xd6, 0xc3, 0xc4, 0x00, 0x00, 0x01, 0x04];
+        for (index, byte) in encoded_offset.iter().rev().enumerate() {
+            let last = index + 1 == encoded_offset.len();
+            patch.push(if last { *byte } else { *byte | 0x80 });
+        }
+        patch.extend_from_slice(&[0x07, 0x04, 0x00, 0x00, 0x01, 0x01, 0x14, 0x00]);
+        patch
+    }
+
     fn check_decode(input: &[u8], src: &[u8]) -> Vec<u8> {
         let out_mem = decode(input, src).expect("Failed to decode");
         #[cfg(feature = "stream")]
@@ -153,6 +178,82 @@ mod tests {
                 code,
                 message: Some(message)
             }) if code != 0 && message == "eof in decode"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "stream")]
+    fn stream_round_trip_covers_block_and_ring_boundary_sources() {
+        // Cover an empty source and sources at the 1 MiB block and 64 MiB ring limits.
+        for size in [0usize, 1024 * 1024, 64 * 1024 * 1024] {
+            let source = vec![0x5a; size];
+            let mut target = source.clone();
+            target.push(0x5a);
+
+            let mut patch = Vec::new();
+            futures::executor::block_on(try_encode_async(&target[..], &source[..], &mut patch))
+                .expect("forward-only streaming encode should succeed");
+            let mut output = Vec::new();
+            futures::executor::block_on(try_decode_async(&patch[..], &source[..], &mut output))
+                .expect("forward-only streaming decode should succeed");
+            assert_eq!(output, target, "forward-only round trip at size {size}");
+
+            let mut patch = Vec::new();
+            futures::executor::block_on(try_encode_async_seekable(
+                &target[..],
+                futures::io::Cursor::new(&source),
+                &mut patch,
+            ))
+            .expect("seekable streaming encode should succeed");
+            let mut output = Vec::new();
+            futures::executor::block_on(try_decode_async_seekable(
+                &patch[..],
+                futures::io::Cursor::new(&source),
+                &mut output,
+            ))
+            .expect("seekable streaming decode should succeed");
+            assert_eq!(output, target, "seekable round trip at size {size}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "stream")]
+    fn decode_stream_rejects_in_ring_copy_beyond_source_end() {
+        const BLOCK_SIZE: u64 = 1024 * 1024;
+        let patch = source_copy_patch(BLOCK_SIZE + 1);
+
+        // Confirm the patch decodes when the source contains the requested range.
+        let full_source = vec![0x5a; (BLOCK_SIZE + 5) as usize];
+        let mut output = Vec::new();
+        futures::executor::block_on(try_decode_async(&patch[..], &full_source[..], &mut output))
+            .expect("copy within the source should decode");
+        assert_eq!(output, vec![0x5a; 4]);
+
+        // This offset maps to a block inside the ring. Since the source is empty,
+        // decoding should report `source file too short`.
+        let mut output = Vec::new();
+        let result =
+            futures::executor::block_on(try_decode_async(&patch[..], &[][..], &mut output));
+        assert!(matches!(
+            result,
+            Err(StreamError::XDelta3 {
+                code,
+                message: Some(message)
+            }) if code != 0 && message == "source file too short"
+        ));
+
+        let mut output = Vec::new();
+        let result = futures::executor::block_on(try_decode_async_seekable(
+            &patch[..],
+            futures::io::Cursor::new(&[][..]),
+            &mut output,
+        ));
+        assert!(matches!(
+            result,
+            Err(StreamError::XDelta3 {
+                code,
+                message: Some(message)
+            }) if code != 0 && message == "source file too short"
         ));
     }
 
