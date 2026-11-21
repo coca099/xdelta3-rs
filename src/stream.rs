@@ -294,8 +294,12 @@ impl<S: Source> SrcBuffer<S> {
                     }
                 }
             } else {
-                // Requested a block past the end of a source whose size is known.
-                &[][..]
+                // The source ended before this block entered the ring. Return an error:
+                // xdelta3 offsets the block pointer before checking its length.
+                return Err(StreamError::SourceRead(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "source block requested past end of source",
+                )));
             };
 
         let src = &mut self.src;

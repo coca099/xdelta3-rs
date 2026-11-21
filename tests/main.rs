@@ -229,8 +229,7 @@ mod tests {
             .expect("copy within the source should decode");
         assert_eq!(output, vec![0x5a; 4]);
 
-        // This offset maps to a block inside the ring. Since the source is empty,
-        // decoding should report `source file too short`.
+        // An empty block in the ring reaches xdelta3, which reports a short source.
         let mut output = Vec::new();
         let result =
             futures::executor::block_on(try_decode_async(&patch[..], &[][..], &mut output));
@@ -246,6 +245,73 @@ mod tests {
         let result = futures::executor::block_on(try_decode_async_seekable(
             &patch[..],
             futures::io::Cursor::new(&[][..]),
+            &mut output,
+        ));
+        assert!(matches!(
+            result,
+            Err(StreamError::XDelta3 {
+                code,
+                message: Some(message)
+            }) if code != 0 && message == "source file too short"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "stream")]
+    fn decode_stream_rejects_copy_far_past_source_end() {
+        const RING_SIZE: u64 = 64 * 1024 * 1024;
+        let patch = source_copy_patch(RING_SIZE + 1);
+
+        // A block outside the ring should fail before reaching xdelta3.
+        let mut output = Vec::new();
+        let result =
+            futures::executor::block_on(try_decode_async(&patch[..], &[][..], &mut output));
+        assert!(matches!(
+            result,
+            Err(StreamError::SourceRead(error))
+                if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
+        let mut output = Vec::new();
+        let result = futures::executor::block_on(try_decode_async_seekable(
+            &patch[..],
+            futures::io::Cursor::new(&[][..]),
+            &mut output,
+        ));
+        assert!(matches!(
+            result,
+            Err(StreamError::SourceRead(error))
+                if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "stream")]
+    fn decode_stream_reports_partial_copy_beyond_source_end() {
+        const BLOCK_SIZE: u64 = 1024 * 1024;
+
+        // This copy extends beyond the loaded partial block, so xdelta3 rejects it.
+        let patch = source_copy_patch(BLOCK_SIZE);
+        let short_source = vec![0x5a; (BLOCK_SIZE + 2) as usize];
+
+        let mut output = Vec::new();
+        let result = futures::executor::block_on(try_decode_async(
+            &patch[..],
+            &short_source[..],
+            &mut output,
+        ));
+        assert!(matches!(
+            result,
+            Err(StreamError::XDelta3 {
+                code,
+                message: Some(message)
+            }) if code != 0 && message == "source file too short"
+        ));
+
+        let mut output = Vec::new();
+        let result = futures::executor::block_on(try_decode_async_seekable(
+            &patch[..],
+            futures::io::Cursor::new(&short_source[..]),
             &mut output,
         ));
         assert!(matches!(
