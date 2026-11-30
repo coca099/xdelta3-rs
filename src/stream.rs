@@ -177,10 +177,26 @@ impl<S: Source> SrcBuffer<S> {
         })
     }
 
+    /// Number of blocks read from the source so far.
+    ///
+    /// Only meaningful while EOF is unknown: the initial read and every
+    /// later fetch fill whole blocks until the first short read, so
+    /// `read_len` is block-aligned.
+    fn loaded_blocks(&self) -> usize {
+        let block_size = self.src.blksize as usize;
+        if !self.eof_known {
+            debug_assert_eq!(
+                self.read_len % block_size,
+                0,
+                "read frontier must be block-aligned before EOF"
+            );
+        }
+        self.read_len / block_size
+    }
+
     async fn fetch(&mut self) -> std::result::Result<bool, StreamError> {
         let block_size = self.src.blksize as usize;
-        // Before EOF, the read frontier is always block-aligned.
-        let idx = self.read_len / block_size;
+        let idx = self.loaded_blocks();
         let start = block_size * (idx % self.block_count);
         let r = start..start + block_size;
         let block = &mut self.buf[r.clone()];
@@ -209,7 +225,7 @@ impl<S: Source> SrcBuffer<S> {
     }
 
     async fn prepare(&mut self, idx: usize) -> std::result::Result<(), StreamError> {
-        while !self.eof_known && idx >= self.read_len / self.src.blksize as usize {
+        while !self.eof_known && idx >= self.loaded_blocks() {
             debug!(
                 "prepare idx={}, block_offset={}, block_count={}",
                 idx, self.block_offset, self.block_count
