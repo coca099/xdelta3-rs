@@ -14,6 +14,13 @@ use log::debug;
 #[allow(unused)]
 const XD3_DEFAULT_WINSIZE: usize = 1 << 23;
 const XD3_DEFAULT_SRCWINSZ: usize = 1 << 26;
+/// Number of blocks that make up the xdelta3 source window.
+const WINDOW_BLOCKS: usize = 64;
+/// Number of blocks kept in the source ring.
+///
+/// One more than the window: xdelta3 can request the block that is exactly
+/// `WINDOW_BLOCKS` behind the newest one.
+const RING_BLOCKS: usize = WINDOW_BLOCKS + 1;
 
 /// Describes an I/O or xdelta3 failure while streaming a patch.
 #[derive(Debug, thiserror::Error)]
@@ -139,18 +146,18 @@ struct SrcBuffer<S> {
 
 impl<S: Source> SrcBuffer<S> {
     async fn with_source(mut read: S) -> std::result::Result<Self, StreamError> {
-        let block_count = 64;
         let max_winsize = XD3_DEFAULT_SRCWINSZ;
-        let blksize = max_winsize / block_count;
+        let blksize = max_winsize / WINDOW_BLOCKS;
+        let ring_size = RING_BLOCKS * blksize;
 
         let mut src: binding::xd3_source = unsafe { std::mem::zeroed() };
         src.blksize = blksize as u32;
         src.max_winsize = max_winsize as u64;
 
-        let mut buf = Vec::with_capacity(max_winsize);
-        buf.resize(max_winsize, 0u8);
+        let mut buf = Vec::with_capacity(ring_size);
+        buf.resize(ring_size, 0u8);
 
-        let read_len = read_until_full_or_eof(&mut read, &mut buf)
+        let read_len = read_until_full_or_eof(&mut read, &mut buf[..max_winsize])
             .await
             .map_err(StreamError::SourceRead)?;
         debug!("SrcBuffer::with_source read_len={}", read_len);
@@ -161,9 +168,9 @@ impl<S: Source> SrcBuffer<S> {
             src,
             read,
             read_len,
-            eof_known: read_len != buf.len(),
+            eof_known: read_len != max_winsize,
 
-            block_count,
+            block_count: RING_BLOCKS,
             block_offset: 0,
             buf: buf.into_boxed_slice(),
             scratch,
@@ -171,8 +178,9 @@ impl<S: Source> SrcBuffer<S> {
     }
 
     async fn fetch(&mut self) -> std::result::Result<bool, StreamError> {
-        let idx = self.block_offset;
         let block_size = self.src.blksize as usize;
+        // Before EOF, the read frontier is always block-aligned.
+        let idx = self.read_len / block_size;
         let start = block_size * (idx % self.block_count);
         let r = start..start + block_size;
         let block = &mut self.buf[r.clone()];
@@ -186,10 +194,12 @@ impl<S: Source> SrcBuffer<S> {
             r, block_len, read_len,
         );
 
-        self.block_offset = self
-            .block_offset
-            .checked_add(1)
-            .ok_or(StreamError::SourceSizeOverflow)?;
+        if idx >= self.block_count {
+            self.block_offset = self
+                .block_offset
+                .checked_add(1)
+                .ok_or(StreamError::SourceSizeOverflow)?;
+        }
         self.read_len = self
             .read_len
             .checked_add(read_len)
@@ -199,7 +209,7 @@ impl<S: Source> SrcBuffer<S> {
     }
 
     async fn prepare(&mut self, idx: usize) -> std::result::Result<(), StreamError> {
-        while !self.eof_known && idx >= self.block_offset + self.block_count {
+        while !self.eof_known && idx >= self.read_len / self.src.blksize as usize {
             debug!(
                 "prepare idx={}, block_offset={}, block_count={}",
                 idx, self.block_offset, self.block_count
@@ -635,6 +645,16 @@ mod tests {
         unsafe { std::slice::from_raw_parts(buffer.src.curblk, buffer.src.onblk as usize) }
     }
 
+    /// Creates a byte source with `blocks` 1 MiB chunks, each filled with its 1-based index.
+    fn numbered_blocks(blocks: usize) -> Vec<u8> {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        let mut source = Vec::with_capacity(blocks * BLOCK_SIZE);
+        for block in 0..blocks {
+            source.resize(source.len() + BLOCK_SIZE, block as u8 + 1);
+        }
+        source
+    }
+
     struct SeekableReader {
         bytes: Vec<u8>,
         pos: u64,
@@ -701,8 +721,9 @@ mod tests {
     fn source_buffer_fills_wrapped_block_and_tracks_partial_eof() {
         const BLOCK_SIZE: usize = 1024 * 1024;
         const PARTIAL_BLOCK_SIZE: usize = BLOCK_SIZE / 2;
+        const RING_SIZE: usize = RING_BLOCKS * BLOCK_SIZE;
 
-        let source = vec![0x5a; XD3_DEFAULT_SRCWINSZ + PARTIAL_BLOCK_SIZE];
+        let source = vec![0x5a; RING_SIZE + PARTIAL_BLOCK_SIZE];
         let reader = ShortReader {
             bytes: &source,
             max_read: 4096,
@@ -719,9 +740,12 @@ mod tests {
 
         assert!(source_buffer.eof_known);
         assert_eq!(source_buffer.read_len, source.len());
-        assert_eq!(source_buffer.block_range(64).len(), PARTIAL_BLOCK_SIZE);
+        assert_eq!(
+            source_buffer.block_range(RING_BLOCKS).len(),
+            PARTIAL_BLOCK_SIZE
+        );
         assert_eq!(source_buffer.src.onblk, PARTIAL_BLOCK_SIZE as u32);
-        assert_eq!(source_buffer.src.max_blkno, 64);
+        assert_eq!(source_buffer.src.max_blkno, RING_BLOCKS as u64);
         assert_eq!(source_buffer.src.onlastblk, PARTIAL_BLOCK_SIZE as u32);
         assert!(source_buffer.buf[PARTIAL_BLOCK_SIZE..BLOCK_SIZE]
             .iter()
@@ -760,12 +784,8 @@ mod tests {
     #[test]
     fn source_buffer_seek_back_with_unknown_eof_keeps_forward_reads_aligned() {
         const BLOCK_SIZE: usize = 1024 * 1024;
-        const RING_BLOCKS: usize = 64;
         // Two blocks past the ring, ensures the end of the source is not known yet.
-        let mut source = Vec::with_capacity((RING_BLOCKS + 2) * BLOCK_SIZE);
-        for block in 0..RING_BLOCKS + 2 {
-            source.resize(source.len() + BLOCK_SIZE, block as u8 + 1);
-        }
+        let source = numbered_blocks(RING_BLOCKS + 2);
         let reader = SeekableReader {
             bytes: source,
             pos: 0,
@@ -794,6 +814,85 @@ mod tests {
         let served = served_block(&source_buffer);
         assert_eq!(served.len(), BLOCK_SIZE);
         assert!(served.iter().all(|byte| *byte == RING_BLOCKS as u8 + 2));
+    }
+
+    #[test]
+    fn source_buffer_keeps_oldest_block_while_window_block_is_requested() {
+        // One block past the ring, so the end of the source is not known yet.
+        let reader = SeekableReader {
+            bytes: numbered_blocks(RING_BLOCKS + 1),
+            pos: 0,
+        };
+        let mut source_buffer = futures::executor::block_on(SrcBuffer::with_source(NoSeek(reader)))
+            .expect("source should initialize");
+        assert!(!source_buffer.eof_known);
+        assert_eq!(source_buffer.read_len, XD3_DEFAULT_SRCWINSZ);
+
+        // The window reaches from block 0 to block `WINDOW_BLOCKS` inclusive.
+        source_buffer.src.getblkno = WINDOW_BLOCKS as u64;
+        futures::executor::block_on(source_buffer.getblk()).expect("window block should be served");
+        assert_eq!(served_block(&source_buffer).len(), 1024 * 1024);
+        assert!(served_block(&source_buffer)
+            .iter()
+            .all(|byte| *byte == WINDOW_BLOCKS as u8 + 1));
+        source_buffer.src.getblkno = 0;
+        futures::executor::block_on(source_buffer.getblk()).expect("block 0 should still be held");
+        assert!(served_block(&source_buffer).iter().all(|byte| *byte == 1));
+
+        // Reading the first block past the ring finally evicts block 0.
+        source_buffer.src.getblkno = RING_BLOCKS as u64;
+        futures::executor::block_on(source_buffer.getblk()).expect("forward read should succeed");
+        source_buffer.src.getblkno = 0;
+        let result = futures::executor::block_on(source_buffer.getblk());
+        assert!(matches!(
+            result,
+            Err(StreamError::SourceRead(ref error)) if error.kind() == io::ErrorKind::Unsupported
+        ));
+    }
+
+    #[test]
+    fn source_buffer_loads_partial_extra_block_without_evicting_first() {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        let source = vec![0x5a; XD3_DEFAULT_SRCWINSZ + BLOCK_SIZE / 2];
+        let mut source_buffer = futures::executor::block_on(SrcBuffer::new(source.as_slice()))
+            .expect("source should initialize");
+
+        assert!(!source_buffer.eof_known);
+        source_buffer.src.getblkno = WINDOW_BLOCKS as u64;
+        futures::executor::block_on(source_buffer.getblk())
+            .expect("partial block should be served");
+        assert!(source_buffer.eof_known);
+        assert_eq!(source_buffer.src.onblk as usize, BLOCK_SIZE / 2);
+        assert_eq!(
+            served_block(&source_buffer),
+            &source[XD3_DEFAULT_SRCWINSZ..]
+        );
+        assert_eq!(source_buffer.src.max_blkno, WINDOW_BLOCKS as u64);
+        assert_eq!(source_buffer.src.onlastblk as usize, BLOCK_SIZE / 2);
+
+        source_buffer.src.getblkno = 0;
+        futures::executor::block_on(source_buffer.getblk()).expect("block 0 should still be held");
+        assert_eq!(served_block(&source_buffer), &source[..BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn source_buffer_discovers_eof_at_window_boundary_without_eviction() {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        let source = vec![0x5a; XD3_DEFAULT_SRCWINSZ];
+        let mut source_buffer = futures::executor::block_on(SrcBuffer::new(source.as_slice()))
+            .expect("source should initialize");
+
+        assert!(!source_buffer.eof_known);
+        source_buffer.src.getblkno = WINDOW_BLOCKS as u64;
+        futures::executor::block_on(source_buffer.getblk()).expect("empty block should be served");
+        assert!(source_buffer.eof_known);
+        assert_eq!(source_buffer.src.onblk, 0);
+        assert_eq!(source_buffer.src.max_blkno, WINDOW_BLOCKS as u64 - 1);
+        assert_eq!(source_buffer.src.onlastblk as usize, BLOCK_SIZE);
+
+        source_buffer.src.getblkno = 0;
+        futures::executor::block_on(source_buffer.getblk()).expect("block 0 should still be held");
+        assert_eq!(served_block(&source_buffer), &source[..BLOCK_SIZE]);
     }
 
     #[test]
@@ -848,8 +947,9 @@ mod tests {
     #[test]
     fn decode_reports_unavailable_block_and_seekable_decode_succeeds() {
         const SEGMENT_SIZE: usize = 16 * 1024;
-        let mut source = vec![0; XD3_DEFAULT_SRCWINSZ + SEGMENT_SIZE];
-        let (first, last) = source.split_at_mut(XD3_DEFAULT_SRCWINSZ);
+        const RING_SIZE: usize = RING_BLOCKS * 1024 * 1024;
+        let mut source = vec![0; RING_SIZE + SEGMENT_SIZE];
+        let (first, last) = source.split_at_mut(RING_SIZE);
         let mut state = 0x9e37_79b9_u32;
         for byte in first[..SEGMENT_SIZE].iter_mut().chain(last.iter_mut()) {
             state ^= state << 13;
@@ -859,7 +959,7 @@ mod tests {
         }
 
         let mut target = Vec::with_capacity(2 * SEGMENT_SIZE);
-        target.extend_from_slice(&source[XD3_DEFAULT_SRCWINSZ..]);
+        target.extend_from_slice(&source[RING_SIZE..]);
         target.extend_from_slice(&source[..SEGMENT_SIZE]);
         let patch = crate::encode(&target, &source).expect("patch encoding should succeed");
 

@@ -27,6 +27,29 @@ mod tests {
     }
 
     #[cfg(feature = "stream")]
+    struct PendingAfterWindow {
+        remaining: usize,
+    }
+
+    #[cfg(feature = "stream")]
+    impl futures::io::AsyncRead for PendingAfterWindow {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let reader = self.get_mut();
+            if reader.remaining == 0 {
+                return Poll::Pending;
+            }
+            let read_size = buffer.len().min(reader.remaining);
+            buffer[..read_size].fill(0x5a);
+            reader.remaining -= read_size;
+            Poll::Ready(Ok(read_size))
+        }
+    }
+
+    #[cfg(feature = "stream")]
     struct TestWriter {
         fail_write: bool,
         zero_write: bool,
@@ -184,8 +207,8 @@ mod tests {
     #[test]
     #[cfg(feature = "stream")]
     fn stream_round_trip_covers_block_and_ring_boundary_sources() {
-        // Cover an empty source and sources at the 1 MiB block and 64 MiB ring limits.
-        for size in [0usize, 1024 * 1024, 64 * 1024 * 1024] {
+        // Cover an empty source and sources at the block, window and ring limits.
+        for size in [0usize, 1024 * 1024, 64 * 1024 * 1024, 65 * 1024 * 1024] {
             let source = vec![0x5a; size];
             let mut target = source.clone();
             target.push(0x5a);
@@ -214,6 +237,23 @@ mod tests {
             .expect("seekable streaming decode should succeed");
             assert_eq!(output, target, "seekable round trip at size {size}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "stream")]
+    fn decode_stream_does_not_read_past_initial_source_window() {
+        use futures::FutureExt;
+
+        let patch = source_copy_patch(0);
+        let source = PendingAfterWindow {
+            remaining: 64 * 1024 * 1024,
+        };
+        let mut output = Vec::new();
+        try_decode_async(&patch[..], source, &mut output)
+            .now_or_never()
+            .expect("decode should not wait for the extra ring block")
+            .expect("decode should succeed");
+        assert_eq!(output, vec![0x5a; 4]);
     }
 
     #[test]
@@ -259,7 +299,7 @@ mod tests {
     #[test]
     #[cfg(feature = "stream")]
     fn decode_stream_rejects_copy_far_past_source_end() {
-        const RING_SIZE: u64 = 64 * 1024 * 1024;
+        const RING_SIZE: u64 = 65 * 1024 * 1024;
         let patch = source_copy_patch(RING_SIZE + 1);
 
         // A block outside the ring should fail before reaching xdelta3.
