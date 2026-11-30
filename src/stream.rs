@@ -121,6 +121,10 @@ impl<R: AsyncRead + AsyncSeek + Unpin> Source for SeekBack<R> {
     }
 }
 
+/// Source blocks for xdelta3, served from a ring of the most recent blocks.
+///
+/// After any error the source position and the ring contents are unspecified,
+/// so the buffer must be discarded.
 struct SrcBuffer<S> {
     src: binding::xd3_source,
     read: S,
@@ -229,7 +233,14 @@ impl<S: Source> SrcBuffer<S> {
     /// Re-read an evicted block into [`SrcBuffer::scratch`].
     ///
     /// Returns `Ok(None)` if the adapter cannot seek. Otherwise, reads the
-    /// block and attempts to restore the source position to `read_len`.
+    /// block and, on success, attempts to restore the source position to
+    /// `read_len`. The source position is unspecified after an error.
+    ///
+    /// # Errors
+    /// Returns [`StreamError::SourceSizeOverflow`] if the block offset does not
+    /// fit in a `u64`. Returns [`StreamError::SourceRead`] if a seek or read
+    /// fails, with kind [`io::ErrorKind::UnexpectedEof`] if the source ends
+    /// before the whole block is reread.
     async fn read_evicted_block(
         &mut self,
         blkno: usize,
@@ -259,6 +270,12 @@ impl<S: Source> SrcBuffer<S> {
         let len = read_until_full_or_eof(read, &mut scratch[..want])
             .await
             .map_err(StreamError::SourceRead)?;
+        if len < want {
+            return Err(StreamError::SourceRead(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "source ended before an evicted block was fully reread",
+            )));
+        }
 
         let frontier = self.read_len as u64;
         self.read
@@ -609,6 +626,15 @@ mod tests {
         }
     }
 
+    /// Bytes of the block most recently published to xdelta3.
+    fn served_block<S: Source>(buffer: &SrcBuffer<S>) -> &[u8] {
+        assert!(!buffer.src.curblk.is_null());
+        assert!(buffer.src.onblk <= buffer.src.blksize);
+        // SAFETY: `curblk` is non-null and addresses `onblk <= blksize` bytes of the ring or
+        // `scratch`, both owned by `buffer`, which the returned slice borrows.
+        unsafe { std::slice::from_raw_parts(buffer.src.curblk, buffer.src.onblk as usize) }
+    }
+
     struct SeekableReader {
         bytes: Vec<u8>,
         pos: u64,
@@ -729,6 +755,70 @@ mod tests {
         assert_eq!(served, &source[..BLOCK_SIZE]);
         // The forward frontier must be restored for the next sequential fetch.
         assert_eq!(source_buffer.read.0.pos, source.len() as u64);
+    }
+
+    #[test]
+    fn source_buffer_seek_back_with_unknown_eof_keeps_forward_reads_aligned() {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        const RING_BLOCKS: usize = 64;
+        // Two blocks past the ring, ensures the end of the source is not known yet.
+        let mut source = Vec::with_capacity((RING_BLOCKS + 2) * BLOCK_SIZE);
+        for block in 0..RING_BLOCKS + 2 {
+            source.resize(source.len() + BLOCK_SIZE, block as u8 + 1);
+        }
+        let reader = SeekableReader {
+            bytes: source,
+            pos: 0,
+        };
+
+        let mut source_buffer =
+            futures::executor::block_on(SrcBuffer::with_source(SeekBack(reader)))
+                .expect("seekable source should initialize");
+        assert!(!source_buffer.eof_known);
+
+        // Requesting the first block past the ring evicts block 0.
+        source_buffer.src.getblkno = RING_BLOCKS as u64;
+        futures::executor::block_on(source_buffer.getblk()).expect("forward read should succeed");
+        assert!(!source_buffer.eof_known);
+
+        source_buffer.src.getblkno = 0;
+        futures::executor::block_on(source_buffer.getblk()).expect("seek-back read should succeed");
+        assert_eq!(source_buffer.src.eof_known, 0);
+        let served = served_block(&source_buffer);
+        assert_eq!(served.len(), BLOCK_SIZE);
+        assert!(served.iter().all(|byte| *byte == 1));
+
+        // The next forward fetch must continue after the last block read, not after block 0.
+        source_buffer.src.getblkno = RING_BLOCKS as u64 + 1;
+        futures::executor::block_on(source_buffer.getblk()).expect("forward read should succeed");
+        let served = served_block(&source_buffer);
+        assert_eq!(served.len(), BLOCK_SIZE);
+        assert!(served.iter().all(|byte| *byte == RING_BLOCKS as u8 + 2));
+    }
+
+    #[test]
+    fn source_buffer_rejects_short_reread_of_evicted_block() {
+        const BLOCK_SIZE: usize = 1024 * 1024;
+        let reader = SeekableReader {
+            bytes: vec![0x5au8; 3 * BLOCK_SIZE],
+            pos: 0,
+        };
+
+        let mut source_buffer =
+            futures::executor::block_on(SrcBuffer::with_source(SeekBack(reader)))
+                .expect("seekable source should initialize");
+
+        // The source loses most of its data after the forward pass measured it.
+        source_buffer.read.0.bytes.truncate(BLOCK_SIZE / 2);
+        source_buffer.block_offset = 1;
+        source_buffer.src.getblkno = 0;
+        let result = futures::executor::block_on(source_buffer.getblk());
+
+        assert!(matches!(
+            result,
+            Err(StreamError::SourceRead(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(source_buffer.src.curblk.is_null());
     }
 
     #[test]
